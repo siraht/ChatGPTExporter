@@ -25,19 +25,43 @@ export class DirectoryArchiveFileSystem implements ArchiveFileSystem {
   }
 
   async writeByteChunksAtomic(path: string, chunks: AsyncIterable<Uint8Array>): Promise<void> {
-    const { directory, name } = await this.resolveParent(path, true);
-    const handle = await directory.getFileHandle(name, { create: true });
-    const writable = await handle.createWritable({ keepExistingData: false });
+    let directory: FileSystemDirectoryHandle;
+    let name: string;
+    try {
+      ({ directory, name } = await this.resolveParent(path, true));
+    } catch (error) {
+      throw filesystemWriteError("resolveParent", path, error);
+    }
+
+    let handle: FileSystemFileHandle;
+    try {
+      handle = await directory.getFileHandle(name, { create: true });
+    } catch (error) {
+      throw filesystemWriteError("getFileHandle", path, error);
+    }
+
+    let writable: FileSystemWritableFileStream;
+    try {
+      writable = await handle.createWritable({ keepExistingData: false });
+    } catch (error) {
+      throw filesystemWriteError("createWritable", path, error);
+    }
+
     try {
       for await (const chunk of chunks) {
         const copy = new Uint8Array(chunk.byteLength);
         copy.set(chunk);
         await writable.write(copy);
       }
-      await writable.close();
     } catch (error) {
       await writable.abort().catch(() => undefined);
-      throw error;
+      throw filesystemWriteError("write", path, error);
+    }
+
+    try {
+      await writable.close();
+    } catch (error) {
+      throw filesystemWriteError("close", path, error);
     }
   }
 
@@ -100,6 +124,22 @@ export class DirectoryArchiveFileSystem implements ArchiveFileSystem {
       else await this.walk(handle as FileSystemDirectoryHandle, path, output);
     }
   }
+}
+
+export class ArchiveFileSystemWriteError extends Error {
+  constructor(
+    readonly stage: string,
+    readonly path: string,
+    readonly originalError: unknown,
+  ) {
+    const detail = originalError instanceof Error ? `${originalError.name}: ${originalError.message}` : String(originalError);
+    super(`Filesystem ${stage} failed for ${path}: ${detail}`);
+    this.name = "ArchiveFileSystemWriteError";
+  }
+}
+
+function filesystemWriteError(stage: string, path: string, error: unknown): Error {
+  return new ArchiveFileSystemWriteError(stage, path, error);
 }
 
 export class MemoryArchiveFileSystem implements ArchiveFileSystem {

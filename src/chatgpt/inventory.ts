@@ -1,4 +1,4 @@
-import type { ArchiveFileSystem } from "../core/filesystem";
+import { ArchiveFileSystemWriteError, type ArchiveFileSystem } from "../core/filesystem";
 import { hashJson, sha256Hex } from "../core/hash";
 import { isJsonObject } from "../core/json";
 import { safePathSegment } from "../core/paths";
@@ -325,8 +325,15 @@ export class ChatGptInventoryEngine {
     this.aggregateBytes += responseBytes;
     if (this.aggregateBytes > this.options.settings.maxInventoryBytes) throw new InventoryError("INVENTORY_BYTE_LIMIT", "Inventory exceeded the configured byte safety limit.");
     const rawResponseHash = await hashJson(body);
-    const path = `source/inventory/${safePathSegment(scope)}/${safePathSegment(chainId, "chain", 220)}/page-${String(pageNumber).padStart(6, "0")}-${rawResponseHash}.json`;
-    await this.options.filesystem.writeTextAtomic(path, prettyJson(body));
+    const page = String(pageNumber).padStart(6, "0");
+    const path = `source/inventory/${safePathSegment(scope)}/${safePathSegment(chainId, "chain", 220)}/page-${page}-${rawResponseHash}.json`;
+    const content = prettyJson(body);
+    try {
+      await this.options.filesystem.writeTextAtomic(path, content);
+    } catch (error) {
+      if (!shouldRetryWithCompactWindowsPath(error)) throw error;
+      await this.options.filesystem.writeTextAtomic(compactWindowsInventoryPath(scope, chainId, page, rawResponseHash), content);
+    }
     this.pages.push({
       scope,
       chainId,
@@ -386,6 +393,32 @@ export class InventoryError extends Error {
   }
 }
 
+function shouldRetryWithCompactWindowsPath(error: unknown): boolean {
+  if (!isWindowsBrowser()) return false;
+  if (error instanceof ArchiveFileSystemWriteError) {
+    return error.stage === "getFileHandle"
+      && error.originalError instanceof DOMException
+      && error.originalError.name === "NotFoundError";
+  }
+  return error instanceof DOMException && error.name === "NotFoundError";
+}
+
+function isWindowsBrowser(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const uaData = (navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData;
+  return uaData?.platform === "Windows"
+    || navigator.platform.startsWith("Win")
+    || navigator.userAgent.includes("Windows");
+}
+
+function compactWindowsInventoryPath(scope: ConversationScope, chainId: string, page: string, rawResponseHash: string): string {
+  if (scope === "project" && chainId === "project-index") return `i/pi/${page}-${rawResponseHash}.json`;
+  if (scope === "project" && chainId.startsWith("project-")) {
+    return `i/p/${safePathSegment(chainId.slice("project-".length), "project", 220)}/${page}-${rawResponseHash}.json`;
+  }
+  return `i/${safePathSegment(scope)}/${safePathSegment(chainId, "chain", 220)}/${page}-${rawResponseHash}.json`;
+}
+
 function validateSettings(settings: InventorySettings): void {
   if (!Number.isInteger(settings.pageSize) || settings.pageSize < 1 || settings.pageSize > 100) throw new InventoryError("INVALID_SETTINGS", "pageSize must be 1-100.");
   if (!Number.isInteger(settings.maxPagesPerChain) || settings.maxPagesPerChain < 1) throw new InventoryError("INVALID_SETTINGS", "maxPagesPerChain must be positive.");
@@ -432,7 +465,13 @@ function nullableTotal(value: JsonValue | undefined, name: string): number | nul
 
 function optionalCursor(value: JsonValue | undefined, name: string): string | null {
   if (value === null || value === undefined) return null;
-  if (typeof value !== "string" || !/^[A-Za-z0-9._~-]{1,512}$/.test(value)) throw new InventoryError("INVALID_INVENTORY_ENVELOPE", `${name} is invalid.`);
+  if (
+    typeof value !== "string"
+    || value.length === 0
+    || /[\u0000-\u001F\u007F]/.test(value)
+  ) {
+    throw new InventoryError("INVALID_INVENTORY_ENVELOPE", `${name} is invalid.`);
+  }
   return value;
 }
 

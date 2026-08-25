@@ -40,7 +40,6 @@ export interface ResolvedEndpoint {
 }
 
 const IDENTIFIER = /^[A-Za-z0-9_-]{1,256}$/;
-const CURSOR = /^[A-Za-z0-9._~-]{1,512}$/;
 const MAX_PAGE_SIZE = 100;
 const MAX_BATCH_SIZE = 10;
 
@@ -265,7 +264,12 @@ function assertIdentifier(value: string, name: string): string {
 }
 
 function assertCursor(value: string): string {
-  if (!CURSOR.test(value)) throw new EndpointValidationError("cursor contains invalid characters");
+  if (
+    value.length === 0
+    || /[\u0000-\u001F\u007F]/.test(value)
+  ) {
+    throw new EndpointValidationError("cursor is invalid");
+  }
   return value;
 }
 

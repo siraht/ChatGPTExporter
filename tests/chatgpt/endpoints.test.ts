@@ -28,6 +28,11 @@ describe("ChatGPT endpoint allowlist", () => {
       operation: "conversation_batch",
       parameters: { conversationIds: Array.from({ length: 11 }, (_, index) => `conversation-${index}`) },
     })).toThrow("1-10");
+    const opaqueCursor = "K1JJRDp+opaque/value==";
+    expect(resolveEndpoint({ operation: "project_page", parameters: { cursor: opaqueCursor } }).path)
+      .toBe("/backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0&cursor=K1JJRDp%2Bopaque%2Fvalue%3D%3D");
+    expect(() => resolveEndpoint({ operation: "project_page", parameters: { cursor: "\u0000" } })).toThrow("cursor is invalid");
+    expect(() => resolveEndpoint({ operation: "project_page", parameters: { cursor: "x".repeat(4096) } })).not.toThrow();
   });
 
   it("constructs shared, account-artifact, and file descriptor adapters without arbitrary URLs", () => {
