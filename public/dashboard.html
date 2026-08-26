@@ -105,7 +105,15 @@
 
       <section class="panel run-panel">
         <p id="status" data-state="idle">Open a signed-in ChatGPT tab to begin preflight.</p>
+        <div id="capture-progress-panel" hidden>
+          <div class="progress-heading">
+            <span id="capture-progress-label">Capture idle</span>
+            <span id="capture-progress-count"></span>
+          </div>
+          <progress id="capture-progress" max="1" value="0"></progress>
+        </div>
         <div id="log" aria-live="polite"></div>
+        <div id="run-log" role="log" aria-live="polite" aria-relevant="additions"></div>
       </section>
 
       <footer>ChatGPTExporter sends no telemetry and has no backend. Access tokens remain in the ChatGPT page and are never stored, logged, or shown here.</footer>

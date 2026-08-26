@@ -100,6 +100,57 @@ describe("journaled ChatGPT capture engine", () => {
     expect(repeatTransport.request).not.toHaveBeenCalled();
   });
 
+  it("records a stale conversation 404 as failed and continues capturing later conversations", async () => {
+    const filesystem = await fixtureFilesystem();
+    const inventory = JSON.parse((await filesystem.readText("inventory.json"))!) as ConversationInventory;
+    inventory.conversations.push({
+      ...inventory.conversations[0]!,
+      logicalKey: `${workspace.workspaceFingerprint}/conversation-2`,
+      conversationId: "conversation-2",
+      listingHashes: ["listing-2"],
+      listingRecords: [{ id: "conversation-2", title: "Synthetic second" }],
+    });
+    inventory.chains[0]!.itemCount = 2;
+    inventory.chains[0]!.uniqueConversationCount = 2;
+    await filesystem.writeTextAtomic("inventory.json", prettyJson(inventory));
+
+    const missing = Object.assign(new Error("ChatGPT request failed with HTTP 404."), {
+      code: "CHATGPT_HTTP_ERROR",
+      status: 404,
+      retryable: false,
+      correlationId: "missing-correlation",
+    });
+    const request = vi.fn(async (operation: ChatGptOperationParameters): Promise<ApiSuccessResponse> => {
+      let body: JsonValue;
+      if (operation.operation === "conversation_batch") {
+        body = [];
+      } else if (operation.operation === "conversation_detail") {
+        if (operation.parameters.conversationId === "conversation-1") throw missing;
+        body = conversationDetail({ id: operation.parameters.conversationId }) as unknown as JsonValue;
+      } else {
+        throw new Error(`unexpected ${operation.operation}`);
+      }
+      return { requestId: "request", protocolVersion: BRIDGE_PROTOCOL_VERSION, ok: true, status: 200, body, responseBytes: JSON.stringify(body).length, correlationId: "correlation" };
+    });
+
+    const result = await new ChatGptCaptureEngine({
+      transport: { request },
+      filesystem,
+      workspace,
+      runId: "run-stale-404",
+      includeAssets: false,
+      includeAccountArtifacts: false,
+      now: clock(),
+    }).run();
+
+    expect(result).toMatchObject({ capturedCount: 1, failedCount: 1 });
+    expect(await filesystem.readText("conversations/conversation-1/complete.json")).toBeUndefined();
+    expect(await filesystem.readText("conversations/conversation-2/complete.json")).toBeDefined();
+    const journal = JSON.parse((await filesystem.readText("runs/run-stale-404.json"))!);
+    expect(journal.entries.find((entry: { conversationId: string; to: string }) => entry.conversationId === "conversation-1" && entry.to === "failed")?.error)
+      .toMatchObject({ code: "CHATGPT_HTTP_ERROR", status: 404, retryable: false, correlationId: "missing-correlation" });
+  });
+
   it("keeps completed batch checkpoints when a later provider request fails", async () => {
     const filesystem = await fixtureFilesystem();
     const inventory = JSON.parse((await filesystem.readText("inventory.json"))!) as ConversationInventory;

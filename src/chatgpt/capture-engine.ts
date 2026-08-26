@@ -140,6 +140,13 @@ export class ChatGptCaptureEngine {
             completedThisRun.add(retrieved.inventory.logicalKey);
             this.progress("complete", result, retrieved.inventory.conversationId);
           }
+          for (const failed of checkpoint.failures) {
+            const failure = safeFailure(failed.error);
+            await store.transition(failed.inventory, "failed", { attempt: 1, correlationId: failure.correlationId, error: failure });
+            result.failedCount += 1;
+            completedThisRun.add(failed.inventory.logicalKey);
+            this.progress("failed", result, failed.inventory.conversationId);
+          }
         });
       } catch (error) {
         const failure = safeFailure(error);
@@ -387,11 +394,12 @@ function mapBatches(batches: RawBatchCapture[]): Map<string, RawBatchCapture> {
 
 function safeFailure(error: unknown): SafeFailure {
   const candidate = error && typeof error === "object"
-    ? error as { code?: unknown; retryable?: unknown; correlationId?: unknown }
+    ? error as { code?: unknown; status?: unknown; retryable?: unknown; correlationId?: unknown }
     : null;
   return {
     code: typeof candidate?.code === "string" ? candidate.code : "CAPTURE_FAILED",
     message: error instanceof Error ? error.message : "Conversation capture failed.",
+    ...(typeof candidate?.status === "number" ? { status: candidate.status } : {}),
     retryable: candidate?.retryable === true,
     correlationId: typeof candidate?.correlationId === "string" ? candidate.correlationId : crypto.randomUUID(),
   };

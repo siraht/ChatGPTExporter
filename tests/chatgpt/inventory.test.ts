@@ -116,6 +116,31 @@ describe("ChatGPT complete inventory", () => {
     }
   });
 
+  it("follows opaque project cursors containing provider punctuation", async () => {
+    const opaqueCursor = "K1JJRDp+opaque/value==";
+    const projectPageCursors: Array<string | null> = [];
+    const transport = scriptedTransport((operation) => {
+      if (operation.operation === "conversation_page") return page([], 0, 0);
+      if (operation.operation === "project_page") {
+        projectPageCursors.push(operation.parameters.cursor);
+        return operation.parameters.cursor === null
+          ? { items: [{ gizmo: { gizmo: { id: "project-opaque" } } }], cursor: opaqueCursor }
+          : { items: [], cursor: null };
+      }
+      if (operation.operation === "project_conversation_page") return { items: [], cursor: null };
+      throw new Error(`unexpected operation ${operation.operation}`);
+    });
+    const inventory = await new ChatGptInventoryEngine({
+      transport,
+      filesystem: new MemoryArchiveFileSystem(),
+      workspace,
+      settings: { ...DEFAULT_INVENTORY_SETTINGS, includeArchived: false, includeProjects: true, includeShared: false },
+    }).run();
+    expect(projectPageCursors).toEqual([null, opaqueCursor]);
+    expect(inventory.complete).toBe(true);
+    expect(inventory.projects?.map((project) => project.projectId)).toEqual(["project-opaque"]);
+  });
+
   it("fails closed when project cursors cycle or claim continuation after an empty page", async () => {
     for (const nextCursor of ["cursor-1", "cursor-2"] as const) {
       let projectCalls = 0;
