@@ -35,6 +35,12 @@ describe("ChatGPT endpoint allowlist", () => {
     expect(() => resolveEndpoint({ operation: "project_page", parameters: { cursor: "x".repeat(4096) } })).not.toThrow();
   });
 
+  it("bounds batch responses but does not discard successfully read detail bodies", () => {
+    expect(resolveEndpoint({ operation: "conversation_batch", parameters: { conversationIds: ["conversation-1"] } }).responseLimitBytes).toBe(100_000_000);
+    expect(resolveEndpoint({ operation: "conversation_detail", parameters: { conversationId: "conversation-1" } }).responseLimitBytes).toBeNull();
+    expect(resolveEndpoint({ operation: "shared_detail", parameters: { shareId: "share-1" } }).responseLimitBytes).toBeNull();
+  });
+
   it("constructs shared, account-artifact, and file descriptor adapters without arbitrary URLs", () => {
     expect(resolveEndpoint({ operation: "project_conversation_page", parameters: { projectId: "project-1", cursor: "0" } }).path)
       .toBe("/backend-api/gizmos/project-1/conversations?cursor=0");

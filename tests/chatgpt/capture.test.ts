@@ -105,6 +105,69 @@ describe("ChatGPT batch-first detail retrieval", () => {
     expect(transport.request).toHaveBeenCalledTimes(5);
   });
 
+  it("falls back to individual details when a batch exceeds the bounded response limit", async () => {
+    const items = [inventoryItem("conversation-1"), inventoryItem("conversation-2")];
+    const oversized = Object.assign(new Error("ChatGPT response exceeded the adapter's safety limit."), {
+      code: "RESPONSE_TOO_LARGE",
+      responseBytes: 100_000_001,
+      correlationId: "oversized-batch",
+    });
+    const request = vi.fn(async (operation: ChatGptOperationParameters): Promise<ApiSuccessResponse> => {
+      if (operation.operation === "conversation_batch") throw oversized;
+      if (operation.operation !== "conversation_detail") throw new Error(`unexpected ${operation.operation}`);
+      const body = conversationDetail({ id: operation.parameters.conversationId }) as unknown as JsonValue;
+      return {
+        requestId: "request-1",
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        ok: true,
+        status: 200,
+        body,
+        responseBytes: JSON.stringify(body).length,
+        correlationId: `single-${operation.parameters.conversationId}`,
+      };
+    });
+    const result = await new ChatGptDetailFetcher({ request }, workspace).fetchAll(items);
+
+    expect(result.conversations.map((item) => item.source)).toEqual(["single", "single"]);
+    expect(result.conversations.map((item) => item.fallbackReason)).toEqual(["batch_response_too_large", "batch_response_too_large"]);
+    expect(result.batches[0]).toMatchObject({
+      requestedConversationIds: ["conversation-1", "conversation-2"],
+      response: null,
+      responseBytes: 100_000_001,
+      correlationId: "oversized-batch",
+    });
+    expect(request).toHaveBeenCalledTimes(3);
+  });
+
+  it("isolates a single-detail 404 and continues retrieving the remaining batch records", async () => {
+    const items = [inventoryItem("conversation-1"), inventoryItem("conversation-2")];
+    const missing = Object.assign(new Error("ChatGPT request failed with HTTP 404."), {
+      code: "CHATGPT_HTTP_ERROR",
+      status: 404,
+      retryable: false,
+      correlationId: "missing-correlation",
+    });
+    const transport = transportFor((operation) => {
+      if (operation.operation === "conversation_batch") return [];
+      if (operation.operation === "conversation_detail") {
+        if (operation.parameters.conversationId === "conversation-1") throw missing;
+        return conversationDetail({ id: operation.parameters.conversationId }) as unknown as JsonValue;
+      }
+      throw new Error(`unexpected ${operation.operation}`);
+    });
+
+    const result = await new ChatGptDetailFetcher(transport, workspace).fetchAll(items);
+
+    expect(result.conversations.map((item) => item.inventory.conversationId)).toEqual(["conversation-2"]);
+    expect(result.failures).toHaveLength(1);
+    expect(result.failures[0]).toMatchObject({
+      inventory: { conversationId: "conversation-1" },
+      source: "single",
+      fallbackReason: "batch_missing",
+      error: { status: 404, code: "CHATGPT_HTTP_ERROR" },
+    });
+  });
+
   it("uses the share adapter for share-only inventory records", async () => {
     const shared = inventoryItem("share_share-1");
     shared.memberships = [{ scope: "shared", shareId: "share-1" }];

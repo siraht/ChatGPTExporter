@@ -17,16 +17,24 @@ export interface RetrievedConversationDetail {
   detail: ChatGptConversationDetail;
   raw: JsonValue;
   source: "batch" | "single" | "shared";
-  fallbackReason?: "batch_missing" | "batch_duplicate" | "batch_invalid" | "batch_graph_suspicious";
+  fallbackReason?: "batch_missing" | "batch_duplicate" | "batch_invalid" | "batch_graph_suspicious" | "batch_response_too_large";
   correlationId: string;
   responseBytes: number;
 }
 
 type BatchFallbackReason = NonNullable<RetrievedConversationDetail["fallbackReason"]>;
 
+export interface FailedConversationDetail {
+  inventory: InventoryConversation;
+  error: unknown;
+  source: "single";
+  fallbackReason: BatchFallbackReason;
+}
+
 export interface DetailCaptureResult {
   batches: RawBatchCapture[];
   conversations: RetrievedConversationDetail[];
+  failures: FailedConversationDetail[];
 }
 
 export type DetailCaptureCheckpoint = (result: DetailCaptureResult) => Promise<void>;
@@ -42,6 +50,7 @@ export class ChatGptDetailFetcher {
 
   async fetchAll(inventory: InventoryConversation[], checkpoint?: DetailCaptureCheckpoint): Promise<DetailCaptureResult> {
     const output: RetrievedConversationDetail[] = [];
+    const failures: FailedConversationDetail[] = [];
     const batches: RawBatchCapture[] = [];
     const regular = inventory.filter((conversation) => !shareIdFor(conversation));
     const shared = inventory.filter((conversation) => shareIdFor(conversation));
@@ -51,28 +60,65 @@ export class ChatGptDetailFetcher {
       const result = await this.fetchBatch(group);
       batches.push(result.batch);
       output.push(...result.conversations);
-      await checkpoint?.({ batches: [result.batch], conversations: result.conversations });
+      failures.push(...result.failures);
+      await checkpoint?.({ batches: [result.batch], conversations: result.conversations, failures: result.failures });
     }
     for (const conversation of shared) {
       const retrieved = await this.fetchShared(conversation, shareIdFor(conversation)!);
       output.push(retrieved);
-      await checkpoint?.({ batches: [], conversations: [retrieved] });
+      await checkpoint?.({ batches: [], conversations: [retrieved], failures: [] });
     }
 
-    if (output.length !== inventory.length) {
-      throw new DetailCaptureError("DETAIL_COUNT_MISMATCH", `Retrieved ${output.length} details for ${inventory.length} inventory records.`);
+    if (output.length + failures.length !== inventory.length) {
+      throw new DetailCaptureError("DETAIL_COUNT_MISMATCH", `Resolved ${output.length + failures.length} details for ${inventory.length} inventory records.`);
     }
-    const logicalKeys = new Set(output.map((item) => item.inventory.logicalKey));
+    const logicalKeys = new Set([
+      ...output.map((item) => item.inventory.logicalKey),
+      ...failures.map((item) => item.inventory.logicalKey),
+    ]);
     if (logicalKeys.size !== inventory.length) throw new DetailCaptureError("DETAIL_DUPLICATE", "Detail retrieval produced duplicate logical conversations.");
-    return { batches, conversations: output };
+    return { batches, conversations: output, failures };
   }
 
-  private async fetchBatch(group: InventoryConversation[]): Promise<{ batch: RawBatchCapture; conversations: RetrievedConversationDetail[] }> {
+  private async fetchBatch(group: InventoryConversation[]): Promise<{
+    batch: RawBatchCapture;
+    conversations: RetrievedConversationDetail[];
+    failures: FailedConversationDetail[];
+  }> {
     const requestedIds = group.map((conversation) => conversation.conversationId);
-    const response = await this.transport.request({
-      operation: "conversation_batch",
-      parameters: { conversationIds: requestedIds },
-    }, this.workspace.accountId, 120_000);
+    let response: Awaited<ReturnType<ChatGptTransport["request"]>>;
+    try {
+      response = await this.transport.request({
+        operation: "conversation_batch",
+        parameters: { conversationIds: requestedIds },
+      }, this.workspace.accountId, 120_000);
+    } catch (error) {
+      if (!isResponseTooLarge(error)) throw error;
+      const conversations: RetrievedConversationDetail[] = [];
+      const failures: FailedConversationDetail[] = [];
+      for (const conversation of group) {
+        try {
+          conversations.push(await this.fetchSingle(conversation, "batch_response_too_large"));
+        } catch (singleError) {
+          if (!isHttpNotFound(singleError)) throw singleError;
+          failures.push({ inventory: conversation, error: singleError, source: "single", fallbackReason: "batch_response_too_large" });
+        }
+      }
+      const failure = error as { correlationId?: unknown; responseBytes?: unknown };
+      return {
+        batch: {
+          requestedConversationIds: requestedIds,
+          returnedConversationIds: [],
+          missingConversationIds: requestedIds,
+          suspiciousConversationIds: [],
+          response: null,
+          responseBytes: typeof failure.responseBytes === "number" ? failure.responseBytes : 0,
+          correlationId: typeof failure.correlationId === "string" ? failure.correlationId : crypto.randomUUID(),
+        },
+        conversations,
+        failures,
+      };
+    }
     const candidates = batchCandidates(response.body);
     const candidateById = new Map<string, { raw: JsonValue; parsed?: ChatGptConversationDetail; issue?: BatchFallbackReason }>();
     const duplicateIds = new Set<string>();
@@ -103,10 +149,17 @@ export class ChatGptDetailFetcher {
     const missingIds = requestedIds.filter((id) => !candidateById.has(id));
     const suspiciousIds = requestedIds.filter((id) => candidateById.get(id)?.issue !== undefined);
     const conversations: RetrievedConversationDetail[] = [];
+    const failures: FailedConversationDetail[] = [];
     for (const conversation of group) {
       const candidate = candidateById.get(conversation.conversationId);
       if (!candidate || candidate.issue || !candidate.parsed) {
-        conversations.push(await this.fetchSingle(conversation, candidate?.issue ?? "batch_missing"));
+        const fallbackReason = candidate?.issue ?? "batch_missing";
+        try {
+          conversations.push(await this.fetchSingle(conversation, fallbackReason));
+        } catch (error) {
+          if (!isHttpNotFound(error)) throw error;
+          failures.push({ inventory: conversation, error, source: "single", fallbackReason });
+        }
       } else {
         conversations.push({
           inventory: conversation,
@@ -129,6 +182,7 @@ export class ChatGptDetailFetcher {
         correlationId: response.correlationId,
       },
       conversations,
+      failures,
     };
   }
 
@@ -250,4 +304,12 @@ function assertRequestedIdentity(requestedId: string, detail: ChatGptConversatio
 function shareIdFor(conversation: InventoryConversation): string | null {
   if (!conversation.conversationId.startsWith("share_")) return null;
   return conversation.memberships.find((membership) => membership.scope === "shared")?.shareId ?? null;
+}
+
+function isHttpNotFound(error: unknown): boolean {
+  return Boolean(error && typeof error === "object" && "status" in error && (error as { status?: unknown }).status === 404);
+}
+
+function isResponseTooLarge(error: unknown): boolean {
+  return Boolean(error && typeof error === "object" && "code" in error && (error as { code?: unknown }).code === "RESPONSE_TOO_LARGE");
 }

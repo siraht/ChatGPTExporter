@@ -36,7 +36,7 @@ export interface ResolvedEndpoint {
   path: string;
   body?: JsonValue;
   requiresAuthentication: boolean;
-  responseLimitBytes: number;
+  responseLimitBytes: number | null;
 }
 
 const IDENTIFIER = /^[A-Za-z0-9_-]{1,256}$/;
@@ -82,7 +82,7 @@ export function resolveEndpoint(request: ChatGptOperationParameters): ResolvedEn
     }
     case "shared_detail": {
       const shareId = assertIdentifier(request.parameters.shareId, "shareId");
-      return endpoint("GET", `/backend-api/share/${shareId}`, true, 100_000_000, request.operation);
+      return endpoint("GET", `/backend-api/share/${shareId}`, true, null, request.operation);
     }
     case "conversation_batch": {
       const ids = request.parameters.conversationIds;
@@ -97,7 +97,7 @@ export function resolveEndpoint(request: ChatGptOperationParameters): ResolvedEn
     }
     case "conversation_detail": {
       const conversationId = assertIdentifier(request.parameters.conversationId, "conversationId");
-      return endpoint("GET", `/backend-api/conversation/${conversationId}`, true, 100_000_000, request.operation);
+      return endpoint("GET", `/backend-api/conversation/${conversationId}`, true, null, request.operation);
     }
     case "account_artifact": {
       const paths = {
@@ -248,7 +248,7 @@ function endpoint(
   method: "GET" | "POST",
   path: string,
   requiresAuthentication: boolean,
-  responseLimitBytes: number,
+  responseLimitBytes: number | null,
   operation: ChatGptOperation,
   body?: JsonValue,
 ): ResolvedEndpoint {

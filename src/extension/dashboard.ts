@@ -31,6 +31,11 @@ const inventorySummary = element<HTMLElement>("inventory-summary");
 const directoryLabel = element<HTMLElement>("directory-label");
 const status = element<HTMLElement>("status");
 const log = element<HTMLElement>("log");
+const captureProgressPanel = element<HTMLElement>("capture-progress-panel");
+const captureProgress = element<HTMLProgressElement>("capture-progress");
+const captureProgressLabel = element<HTMLElement>("capture-progress-label");
+const captureProgressCount = element<HTMLElement>("capture-progress-count");
+const runLog = element<HTMLElement>("run-log");
 
 let directoryHandle: FileSystemDirectoryHandle | undefined;
 let client: ChatGptClient | undefined;
@@ -274,6 +279,11 @@ async function runCapture(): Promise<void> {
     return;
   }
   setBusy(captureButton, true);
+  beginCaptureProgress();
+  log.textContent = "Capture run in progress. See live progress and run log below.";
+  runLog.replaceChildren();
+  appendRunLog("Capture started.");
+  setStatus("Starting capture and preparing resumable state…", "busy");
   inventoryButton.disabled = true;
   chooseButton.disabled = true;
   workspaceSelect.disabled = true;
@@ -291,6 +301,7 @@ async function runCapture(): Promise<void> {
     for (const workspace of verifiedWorkspaces) {
       const archive = await directoryHandle.getDirectoryHandle(`ChatGPTExport-${workspace.workspaceFingerprint}`, { create: true });
       const runId = `capture-${Date.now()}-${crypto.randomUUID()}`;
+      appendRunLog(`Workspace ${workspace.workspaceFingerprint.slice(0, 8)}…: preparing account artifacts, project assets, and completion markers.`);
       const result = await new ChatGptCaptureEngine({
         transport: controlled,
         filesystem: new DirectoryArchiveFileSystem(archive),
@@ -300,7 +311,15 @@ async function runCapture(): Promise<void> {
         includeAssets: assetScope.checked,
         includeAccountArtifacts: accountScope.checked,
         onProgress: (progress) => {
+          if (progress.phase === "writing") {
+            captureProgressPanel.hidden = false;
+            captureProgressLabel.textContent = `Writing ${shortId(progress.conversationId)}`;
+            setStatus(`Writing ${shortId(progress.conversationId)}…`, "busy");
+            return;
+          }
+          updateCaptureProgress(progress.completed, progress.total, progress.phase);
           setStatus(`Capturing ${workspace.workspaceFingerprint.slice(0, 8)}…: ${progress.completed}/${progress.total} complete (${progress.phase})…`, "busy");
+          appendRunLog(`${progress.phase === "failed" ? "FAILED" : "Complete"} ${progress.completed}/${progress.total}: ${shortId(progress.conversationId)}`);
         },
       }).run();
       captured += result.capturedCount;
@@ -311,10 +330,13 @@ async function runCapture(): Promise<void> {
       audits.push(await auditArchive({ filesystem: new DirectoryArchiveFileSystem(archive), extensionVersion: chrome.runtime.getManifest().version }));
     }
     const terminal = combineAuditState(audits);
+    finishCaptureProgress();
     setStatus(`Capture ${terminal}: ${captured} fetched, ${rebuilt} rebuilt, ${skipped} unchanged, ${failures} failed, ${partialAssets} partial asset scopes.`, terminal === "complete" ? "complete" : terminal === "conversations complete / assets partial" ? "partial" : "error");
+    appendRunLog(`Capture ${terminal}: ${captured} fetched, ${rebuilt} rebuilt, ${skipped} unchanged, ${failures} failed, ${partialAssets} partial asset scopes.`);
     log.textContent = "Independent set/hash/graph/asset validation was written to reports/validation.md and reports/validation.json. Run Revalidate only after moving or inspecting the archive; rerun capture to retry incomplete records.";
     revalidateButton.disabled = false;
   } catch (error) {
+    appendRunLog(`ERROR: ${error instanceof Error ? error.message : String(error)}`);
     showError(error);
   } finally {
     activeController = undefined;
@@ -325,6 +347,47 @@ async function runCapture(): Promise<void> {
     workspaceSelect.disabled = false;
     preflightButton.disabled = false;
   }
+}
+
+function beginCaptureProgress(): void {
+  captureProgressPanel.hidden = false;
+  captureProgress.removeAttribute("value");
+  captureProgress.max = 1;
+  captureProgressLabel.textContent = "Preparing capture";
+  captureProgressCount.textContent = "Starting…";
+}
+
+function updateCaptureProgress(completed: number, total: number, phase: string): void {
+  captureProgressPanel.hidden = false;
+  captureProgress.max = Math.max(total, 1);
+  captureProgress.value = Math.min(completed, total);
+  const percent = total === 0 ? 100 : Math.floor((completed / total) * 100);
+  captureProgressLabel.textContent = phase === "failed" ? "Capture continuing with failures" : "Capturing conversations";
+  captureProgressCount.textContent = `${completed}/${total} (${percent}%)`;
+}
+
+function finishCaptureProgress(): void {
+  if (!captureProgress.hasAttribute("value")) {
+    captureProgress.max = 1;
+    captureProgress.value = 1;
+  } else {
+    captureProgress.value = captureProgress.max;
+  }
+  captureProgressLabel.textContent = "Capture finished";
+  captureProgressCount.textContent = "100%";
+}
+
+function appendRunLog(message: string): void {
+  const timestamp = new Date().toLocaleTimeString();
+  const line = document.createElement("div");
+  line.textContent = `[${timestamp}] ${message}`;
+  runLog.append(line);
+  while (runLog.childElementCount > 500) runLog.firstElementChild?.remove();
+  runLog.scrollTop = runLog.scrollHeight;
+}
+
+function shortId(value: string): string {
+  return value.length <= 16 ? value : `${value.slice(0, 8)}…${value.slice(-6)}`;
 }
 
 function confirmInventory(): void {

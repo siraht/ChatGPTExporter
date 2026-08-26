@@ -64,7 +64,7 @@ async function execute(request: ApiRequest): Promise<ApiResponse> {
     });
     const text = await response.text();
     const responseBytes = new TextEncoder().encode(text).byteLength;
-    if (responseBytes > endpoint.responseLimitBytes) {
+    if (endpoint.responseLimitBytes !== null && responseBytes > endpoint.responseLimitBytes) {
       return failureResponse(request.requestId, "RESPONSE_TOO_LARGE", "ChatGPT response exceeded the adapter's safety limit.", {
         status: response.status,
         responseBytes,
