@@ -1,4 +1,5 @@
 // Runtime shape adapted from GrokExporter commit 85922d6; requests are operation descriptors, never URLs or headers.
+import { findResponsiveTab, RELAY_PING } from "./tab-discovery";
 import { validateOperation } from "../chatgpt/endpoints";
 import { failureResponse, type ApiRequest, type ApiResponse, type FindTabResult, parseApiRequest, requestId } from "./protocol";
 
@@ -22,9 +23,7 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
 
 async function findChatGptTab(): Promise<FindTabResult> {
   const tabs = await chrome.tabs.query({ url: ["https://chatgpt.com/*"] });
-  const tab = tabs.find((candidate) => candidate.active) ?? tabs[0];
-  if (tab?.id === undefined) return { ok: false, error: "Open and sign in to chatgpt.com, then try again." };
-  return { ok: true, tabId: tab.id, ...(tab.title === undefined ? {} : { title: tab.title }) };
+  return findResponsiveTab(tabs, (tabId) => chrome.tabs.sendMessage(tabId, { type: RELAY_PING }, { frameId: 0 }));
 }
 
 async function forwardApiRequest(tabId: unknown, value: unknown): Promise<ApiResponse> {

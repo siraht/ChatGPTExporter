@@ -1,8 +1,13 @@
 // Relay shape adapted from GrokExporter commit 85922d6; it validates the typed request before crossing page worlds.
+import { RELAY_PING, RELAY_PONG } from "./tab-discovery";
 import { failureResponse, isApiResponse, PAGE_REQUEST_CHANNEL, PAGE_RESPONSE_CHANNEL, parseApiRequest, requestId, type ApiRequest, type ApiResponse } from "./protocol";
 
 chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) => {
   const data = message as { type?: string; request?: unknown } | undefined;
+  if (data?.type === RELAY_PING) {
+    sendResponse(RELAY_PONG);
+    return false;
+  }
   if (data?.type !== "CHATGPT_EXPORTER_PAGE_REQUEST") return false;
   let request: ApiRequest;
   try {
